@@ -103,7 +103,9 @@ def get_existing_radios():
         stations = data.get('subsonic-response', {}).get('internetRadioStations', {}).get('internetRadioStation', [])
         if isinstance(stations, dict): 
             stations = [stations]
-        return [s['streamUrl'] for s in stations if 'streamUrl' in s]
+        # originalele (stațiile sunt înfășurate în releu) — altfel detectarea
+        # duplicatelor nu mai prinde nimic
+        return [unwrap_relay(s['streamUrl']) for s in stations if 'streamUrl' in s]
     except:
         return []
 
@@ -469,17 +471,68 @@ def search_radio(name, country, offset, reverse="true"):
     except:
         return []
 
+# 2026-12-23: stațiile noi intră DIRECT prin releu (forma ?u=<original>, pe care
+# releul o acceptă fără mapare) și cu logo — nu mai așteaptă jobul zilnic de
+# 08:30, care doar le aduce la forma citibilă /relay/<slug>.
+RELAY_BASE = "https://radio.local.pi-srv.com/relay"
+IMG_MAGIC = {b"\x89PNG": "png", b"\xff\xd8\xff": "jpeg", b"GIF8": "gif", b"RIFF": "webp"}
+
+
+def _fetch_logo(url):
+    try:
+        r = requests.get(url, timeout=10, headers={"User-Agent": "homelab-radio-logos/1.0"})
+        data = r.content[:5 << 20]
+    except Exception:
+        return None
+    ext = next((e for m, e in IMG_MAGIC.items() if data.startswith(m)), None)
+    if not ext or (ext == "webp" and data[8:12] != b"WEBP"):
+        return None  # ICO/SVG/HTML: Navidrome nu le decodează
+    width = int.from_bytes(data[16:20], "big") if ext == "png" else 0
+    return data, ext, width
+
+
+def upload_logo(station, name):
+    """Logo în Navidrome (API nativ, admin): favicon-ul din radio-browser,
+    fallback favicon-ul Google al homepage-ului. Eșecul nu contează — jobul
+    zilnic --logos reîncearcă."""
+    try:
+        cands = [station.get("favicon") or ""]
+        host = urlparse(station.get("homepage") or "").hostname
+        if host:
+            cands.append(f"https://www.google.com/s2/favicons?sz=256&domain={host}")
+        img = None
+        for c in filter(None, cands):
+            cand = _fetch_logo(c)
+            if cand and (img is None or cand[2] > img[2]):
+                img = cand
+            if img and (img[2] == 0 or img[2] >= 64):
+                break
+        if not img:
+            return False
+        jwt = requests.post(f"{NAVIDROME_URL}/auth/login", timeout=10,
+                            json={"username": USERNAME, "password": PASSWORD}).json()["token"]
+        rid = next((s["id"] for s in get_radios() if s.get("name") == name), None)
+        if not rid:
+            return False
+        r = requests.post(f"{NAVIDROME_URL}/api/radio/{rid}/image", timeout=30,
+                          headers={"X-ND-Authorization": f"Bearer {jwt}"},
+                          files={"image": (f"logo.{img[1]}", img[0], f"image/{img[1]}")})
+        return r.ok
+    except Exception:
+        return False
+
+
 def add_to_navidrome(station):
     endpoint = f"{NAVIDROME_URL}/rest/createInternetRadioStation"
+    original = unquote(station['url_resolved'])
     params = {"u": USERNAME, "t": TOKEN, "s": SALT, "v": VERSION, "c": "NaviRadioManager", "f": "json",
-              "name": station['name'], "streamUrl": unquote(station['url_resolved']), "homepageUrl": unquote(station.get('homepage', ''))}
-    # DEBUG
-    #st.write(f"🔍 Parametri inviati: {params}")
+              "name": station['name'], "streamUrl": f"{RELAY_BASE}?u={quote(original, safe='')}",
+              "homepageUrl": unquote(station.get('homepage', ''))}
     try:
         r = requests.get(endpoint, params=params, timeout=10)
         result = r.json()
-        #st.write(f"📡 Risposta: {result}")  # DEBUG
-        #time.sleep(5)
+        if result.get('subsonic-response', {}).get('status') == 'ok':
+            upload_logo(station, station['name'])
         return result
     except:
         return {"subsonic-response": {"status": "failed"}}
@@ -1124,7 +1177,7 @@ with main_area.container():
                     target_url = clean_u(stream_url)
 
                     for my_r in all_my_radios:
-                        current_nav_url = clean_u(my_r.get('url') or my_r.get('streamUrl', ''))
+                        current_nav_url = clean_u(unwrap_relay(my_r.get('url') or my_r.get('streamUrl', '')))
                         if target_url and current_nav_url and (target_url == current_nav_url or target_url in current_nav_url or current_nav_url in target_url):
                             is_duplicate = True
                             navidrome_id = my_r.get('id')
